@@ -1,3 +1,4 @@
+# Modified 2026-12-10 for the private Registry: runtime memory preflight.
 import math
 from abc import ABC, abstractmethod
 import numpy as np
@@ -6,6 +7,8 @@ import torch.nn.functional as TF
 import torchvision.transforms.functional as F
 from PIL import Image
 from scipy.ndimage import gaussian_filter, grey_dilation, binary_closing, binary_fill_holes
+
+from ._offline_memory import check_allocation, tensor_bytes
 
 try:
     import comfy.utils
@@ -28,9 +31,60 @@ except ImportError:
     nodes = _MockNodes()
 
 
+def _guard(device, required_bytes, operation):
+    check_allocation(required_bytes, device, f"Inpaint {operation}")
+
+
+def _guard_group(operation, *allocations):
+    by_device = {}
+    for device, required_bytes in allocations:
+        by_device[device] = by_device.get(device, 0) + required_bytes
+    for device, required_bytes in by_device.items():
+        _guard(device, required_bytes, operation)
+
+
+def _move(tensor, device, operation, dtype=None):
+    dtype = tensor.dtype if dtype is None else dtype
+    if tensor.device == torch.device(device) and dtype == tensor.dtype:
+        return tensor
+    # Keep dtype conversion and transfer separate so either allocator is checked.
+    if dtype != tensor.dtype:
+        _guard(tensor.device, tensor.numel() * dtype.itemsize, operation)
+        tensor = tensor.to(dtype=dtype)
+    if tensor.device != torch.device(device):
+        _guard(device, tensor_bytes(tensor), operation)
+        tensor = tensor.to(device)
+    return tensor
+
+
+def _stack(tensors, operation):
+    dtype = tensors[0].dtype
+    for tensor in tensors[1:]:
+        dtype = torch.promote_types(dtype, tensor.dtype)
+    # Mixed dtypes may promote copies while assembling the output.
+    output = len(tensors) * tensors[0].numel() * dtype.itemsize
+    promotion = sum(tensor.numel() * dtype.itemsize for tensor in tensors if tensor.dtype != dtype)
+    _guard(tensors[0].device, output + promotion, operation)
+    return torch.stack(tensors, dim=0)
+
+
+def _tile_batch(tensor, target_batch, operation):
+    # Include the advanced-index input list and its int64 index tensor.
+    _guard("cpu", 40 * target_batch, operation)
+    _guard(tensor.device, tensor_bytes(tensor[0]) * target_batch + 8 * target_batch, operation)
+    indices = [i % tensor.shape[0] for i in range(target_batch)]
+    return tensor[indices]
+
+
+def _gray_alpha_to_rgba(image):
+    _guard(image.device, 7 * tensor_bytes(image[..., :1]), "expand gray and alpha channels")
+    return torch.cat([image[..., 0:1].repeat(1, 1, 1, 3), image[..., 1:2]], dim=-1)
+
+
 def _sanitize_image_tensor(image: torch.Tensor, allow_grayscale: bool = False) -> torch.Tensor:
     if not torch.is_tensor(image):
         raise TypeError(f"Expected torch.Tensor for image, got {type(image).__name__}")
+    _guard(image.device, 3 * image.numel() * max(image.element_size(), 4), "normalize image")
     image = image.clone()
     if not image.is_floating_point():
         image = image.float() / 255.0 if (image.numel() > 0 and image.max() > 1.0) else image.float()
@@ -70,9 +124,10 @@ def _sanitize_image_tensor(image: torch.Tensor, allow_grayscale: bool = False) -
 
     # Defensive channel harmonization
     if image.shape[-1] == 1 and not allow_grayscale:
+        _guard(image.device, 3 * tensor_bytes(image), "expand image channels")
         image = image.repeat(1, 1, 1, 3)
     elif image.shape[-1] == 2:
-        image = torch.cat([image[..., 0:1].repeat(1, 1, 1, 3), image[..., 1:2]], dim=-1)
+        image = _gray_alpha_to_rgba(image)
     elif image.shape[-1] > 4:
         image = image[..., :4]
 
@@ -86,6 +141,7 @@ def _sanitize_mask_tensor(mask: torch.Tensor) -> torch.Tensor:
         raise TypeError(f"Expected torch.Tensor for mask, got {type(mask).__name__}")
     if mask.numel() == 0:
         return None
+    _guard(mask.device, 3 * mask.numel() * max(mask.element_size(), 4), "normalize mask")
     mask = mask.clone()
     is_integer_mask = not mask.is_floating_point()
     if is_integer_mask:
@@ -145,6 +201,8 @@ def _sanitize_mask_tensor(mask: torch.Tensor) -> torch.Tensor:
 
 def _add_opaque_alpha(image: torch.Tensor) -> torch.Tensor:
     # [..., 1 or 3] -> [..., 4] with alpha = 1. Returns a new tensor.
+    extra_channels = 8 if image.shape[-1] == 1 else 5
+    _guard(image.device, extra_channels * tensor_bytes(image[..., :1]), "add opaque alpha")
     if image.shape[-1] == 1:
         image = image.repeat_interleave(3, dim=-1)
     return torch.cat([image, torch.ones_like(image[..., :1])], dim=-1)
@@ -155,7 +213,8 @@ def _has_pasted_transparency(image: torch.Tensor, mask: torch.Tensor) -> bool:
     # Opaque RGBA outputs (alpha ~1, e.g. regular Qwen 2.1 edits) return False.
     if image.shape[-1] != 4:
         return False
-    mask = mask.to(device=image.device)
+    mask = _move(mask, image.device, "transfer transparency mask")
+    _guard(image.device, 3 * image[..., 3].numel(), "detect pasted transparency")
     if mask.ndim == image.ndim:
         mask = mask[..., 0]
     return bool(((image[..., 3] < 0.5) & (mask > 0)).any())
@@ -247,10 +306,10 @@ class ProcessorLogic(ABC):
         mask = _sanitize_mask_tensor(mask)
 
         if mask is None:
+            _guard(inpainted_image.device, tensor_bytes(inpainted_image[..., :1]), "create stitch mask")
             mask = torch.ones((inpainted_image.shape[0], inpainted_image.shape[1], inpainted_image.shape[2]), device=inpainted_image.device, dtype=inpainted_image.dtype)
         elif mask.shape[0] != inpainted_image.shape[0]:
-            idx = [i % mask.shape[0] for i in range(inpainted_image.shape[0])]
-            mask = mask[idx]
+            mask = _tile_batch(mask, inpainted_image.shape[0], "match stitch mask batch")
 
         ctc_w = max(1, int(ctc_w))
         ctc_h = max(1, int(ctc_h))
@@ -265,6 +324,8 @@ class ProcessorLogic(ABC):
         else:  # Downscaling
             resized_image = self.rescale_i(inpainted_image, ctc_w, ctc_h, downscale_algorithm)
             resized_mask = self.rescale_m(mask, ctc_w, ctc_h, downscale_algorithm)
+
+        _guard(resized_mask.device, 3 * tensor_bytes(resized_mask), "prepare resized stitch mask")
 
         # Defensively ensure resized_mask is 3D [B, H, W] before unsqueezing
         if resized_mask.ndim == 4:
@@ -317,6 +378,16 @@ class ProcessorLogic(ABC):
         if canvas_crop.shape[-1] in [1, 3] and _has_pasted_transparency(resized_image, resized_mask):
             canvas_image = _add_opaque_alpha(canvas_image)
             canvas_crop = canvas_image[:, crop_y1:crop_y2, crop_x1:crop_x2]
+
+        # Reserve channel conversion, finite copies, transfers and the blend's live terms.
+        pixels = max(resized_image.shape[0], canvas_crop.shape[0]) * actual_h * actual_w
+        channels = max(resized_image.shape[-1], canvas_crop.shape[-1])
+        color_bytes = pixels * channels * max(resized_image.element_size(), canvas_crop.element_size())
+        mask_bytes = pixels * max(resized_mask.element_size(), canvas_crop.element_size())
+        _guard_group("reconcile and blend stitch region",
+                     (resized_image.device, 4 * color_bytes),
+                     (resized_mask.device, mask_bytes),
+                     (canvas_crop.device, 4 * color_bytes + 2 * mask_bytes))
 
         # --- Channel reconciliation (defensive handling of RGB vs RGBA vs Grayscale) ---
         c_canvas = canvas_crop.shape[-1]
@@ -376,10 +447,22 @@ class ProcessorLogic(ABC):
         return output_image
 
 
+def _pillow_resize_bytes(source, width, height):
+    source_height, source_width = source.shape[-2:]
+    channels = source.shape[0] if source.ndim == 3 else 1
+    # Pillow's two-pass resize can hold a horizontal intermediate larger than
+    # both endpoints when a narrow/tall input is widened and shortened.
+    intermediate = 4 * width * source_height if width != source_width and height != source_height else 0
+    # Downscaling increases filter support. Coefficients are linear in the axis sizes.
+    coefficients = 128 * (source_width + source_height + width + height)
+    return 12 * source.numel() + 16 * width * height * channels + intermediate + coefficients
+
+
 def _pil_resize_image(chw: torch.Tensor, width: int, height: int, algorithm_enum) -> torch.Tensor:
     # chw: [C, H, W]. Resize color and alpha separately: Pillow's RGBA resize
     # premultiplies by alpha, which destroys colors in (semi-)transparent areas.
-    chw = chw.float().cpu()
+    _guard("cpu", _pillow_resize_bytes(chw, width, height), "resize image on CPU")
+    chw = _move(chw, "cpu", "stage image for Pillow", dtype=torch.float32)
     if chw.shape[0] == 4:
         rgb = F.to_tensor(F.to_pil_image(chw[:3]).resize((width, height), algorithm_enum))
         alpha = F.to_tensor(F.to_pil_image(chw[3:4]).resize((width, height), algorithm_enum))
@@ -419,7 +502,7 @@ class CPUProcessorLogic(ProcessorLogic):
         height = max(1, int(height))
         c = samples.shape[-1]
         if c == 2:
-            samples = torch.cat([samples[..., 0:1].repeat(1, 1, 1, 3), samples[..., 1:2]], dim=-1)
+            samples = _gray_alpha_to_rgba(samples)
         elif c > 4:
             samples = samples[..., :4]
         samples = samples.movedim(-1, 1)  # [B, C, H, W]
@@ -427,7 +510,7 @@ class CPUProcessorLogic(ProcessorLogic):
         results = []
         for i in range(samples.shape[0]):
             results.append(_pil_resize_image(samples[i], width, height, algorithm_enum))
-        samples = torch.stack(results, dim=0)
+        samples = _stack(results, "stack Pillow resize output")
         samples = samples.movedim(1, -1)
         return samples
 
@@ -443,15 +526,18 @@ class CPUProcessorLogic(ProcessorLogic):
             elif samples.shape[1] == 1:
                 samples = samples.squeeze(1)
             elif samples.shape[-1] in [3, 4]:
+                _guard(samples.device, 3 * tensor_bytes(samples[..., 0]), "convert resize mask to grayscale")
                 samples = 0.2989 * samples[..., 0] + 0.5870 * samples[..., 1] + 0.1140 * samples[..., 2]
             else:
                 samples = samples[..., 0]
         algorithm_enum = _get_pil_resampling(algorithm)
         results = []
         for i in range(samples.shape[0]):
-            samples_pil: Image.Image = F.to_pil_image(samples[i].float().cpu()).resize((width, height), algorithm_enum)
+            _guard("cpu", _pillow_resize_bytes(samples[i], width, height), "resize mask on CPU")
+            sample = _move(samples[i], "cpu", "stage mask for Pillow", dtype=torch.float32)
+            samples_pil: Image.Image = F.to_pil_image(sample).resize((width, height), algorithm_enum)
             results.append(F.to_tensor(samples_pil).squeeze(0))
-        samples = torch.stack(results, dim=0)
+        samples = _stack(results, "stack Pillow resize output")
         return samples
 
     def fillholes_iterative_hipass_fill_m(self, samples):
@@ -462,19 +548,21 @@ class CPUProcessorLogic(ProcessorLogic):
         thresholds = [1, 0.99, 0.97, 0.95, 0.93, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1]
         results = []
         for i in range(samples.shape[0]):
-            mask_np = samples[i].float().cpu().numpy()
+            _guard("cpu", 36 * samples[i].numel(), "fill mask holes on CPU")
+            mask_np = _move(samples[i], "cpu", "stage mask for hole filling", dtype=torch.float32).numpy()
             for threshold in thresholds:
                 thresholded_mask = mask_np >= threshold
                 closed_mask = binary_closing(thresholded_mask, structure=np.ones((3, 3)), border_value=1)
                 filled_mask = binary_fill_holes(closed_mask)
                 mask_np = np.maximum(mask_np, np.where(filled_mask != 0, threshold, 0))
             results.append(torch.from_numpy(mask_np.astype(np.float32)))
-        res = torch.stack(results, dim=0).to(samples.device)
+        res = _move(_stack(results, "stack processed masks"), samples.device, "return processed mask to device")
         if is_2d:
             res = res.squeeze(0)
         return res
 
     def hipassfilter_m(self, samples, threshold):
+        _guard(samples.device, tensor_bytes(samples) + samples.numel(), "filter mask peaks")
         filtered_mask = samples.clone()
         filtered_mask[filtered_mask < threshold] = 0
         return filtered_mask
@@ -488,18 +576,20 @@ class CPUProcessorLogic(ProcessorLogic):
             mask = mask.unsqueeze(0)
         sigma = pixels / 4
         kernel_size = math.ceil(sigma * 1.5 + 1)
-        kernel = np.ones((kernel_size, kernel_size), dtype=np.uint8)
         results = []
         for i in range(mask.shape[0]):
-            mask_np = mask[i].float().cpu().numpy()
-            dilated_mask = grey_dilation(mask_np, footprint=kernel, mode='reflect')
+            _guard("cpu", 20 * mask[i].numel() + 16 * kernel_size, "dilate mask on CPU")
+            mask_np = _move(mask[i], "cpu", "stage mask for dilation", dtype=torch.float32).numpy()
+            # A flat rectangular size is the all-ones footprint, implemented as separable filters.
+            dilated_mask = grey_dilation(mask_np, size=(kernel_size, kernel_size), mode='reflect')
             results.append(torch.from_numpy(dilated_mask.astype(np.float32)).clamp(0.0, 1.0))
-        res = torch.stack(results, dim=0).to(mask.device)
+        res = _move(_stack(results, "stack dilated masks"), mask.device, "return dilated mask to device")
         if is_2d:
             res = res.squeeze(0)
         return res
 
     def invert_m(self, samples):
+        _guard(samples.device, 2 * samples.numel() * max(samples.element_size(), 4), "invert mask")
         if samples.dtype == torch.bool:
             return (~samples).float()
         inverted_mask = samples.clone()
@@ -518,15 +608,18 @@ class CPUProcessorLogic(ProcessorLogic):
         sigma = pixels / 4 
         results = []
         for i in range(samples.shape[0]):
-            mask_np = samples[i].float().cpu().numpy()
+            radius = int(4.0 * sigma + 0.5)
+            _guard("cpu", 16 * samples[i].numel() + 24 * (2 * radius + 1), "blur mask on CPU")
+            mask_np = _move(samples[i], "cpu", "stage mask for blur", dtype=torch.float32).numpy()
             blurred_mask = gaussian_filter(mask_np, sigma=sigma, mode='reflect')
             results.append(torch.from_numpy(blurred_mask).float().clamp(0.0, 1.0))
-        res = torch.stack(results, dim=0).to(samples.device)
+        res = _move(_stack(results, "stack processed masks"), samples.device, "return processed mask to device")
         if is_2d:
             res = res.squeeze(0)
         return res
 
     def debug_context_location_in_image(self, image, x, y, w, h):
+        _guard(image.device, tensor_bytes(image), "copy debug image")
         debug_image = image.clone()
         B, img_h, img_w, C = image.shape
         x1 = max(0, min(img_w, int(x)))
@@ -632,8 +725,14 @@ class CPUProcessorLogic(ProcessorLogic):
         assert new_W >= 0, f"Error: Trying to crop too much, width ({new_W}) must be >= 0"
 
         if optional_context_mask is None:
+            _guard(image.device, B * H * W * mask.element_size(), "create outpainting context mask")
             optional_context_mask = torch.zeros(B, H, W, device=image.device, dtype=mask.dtype)
 
+        pixels = B * new_H * new_W
+        _guard_group("allocate outpainting canvas",
+                     (image.device, 2 * pixels * C * image.element_size()),
+                     (mask.device, pixels * mask.element_size()),
+                     (optional_context_mask.device, pixels * optional_context_mask.element_size()))
         expanded_image = torch.zeros(B, new_H, new_W, C, device=image.device, dtype=image.dtype)
         expanded_mask = torch.ones(B, new_H, new_W, device=mask.device, dtype=mask.dtype)
         expanded_optional_context_mask = torch.zeros(B, new_H, new_W, device=optional_context_mask.device, dtype=optional_context_mask.dtype)
@@ -687,6 +786,7 @@ class CPUProcessorLogic(ProcessorLogic):
         x_list, y_list, w_list, h_list = [], [], [], []
         for i in range(B):
             mask_squeezed = mask[i]
+            _guard(device, 16 * mask_squeezed.numel(), "find CPU context coordinates")
             non_zero_indices = torch.nonzero(mask_squeezed)
             if non_zero_indices.numel() == 0:
                 bx, by, bw, bh = -1, -1, -1, -1
@@ -757,6 +857,7 @@ class CPUProcessorLogic(ProcessorLogic):
         return None, new_x, new_y, new_w, new_h
 
     def crop_magic_im(self, image, mask, x, y, w, h, target_w, target_h, padding, downscale_algorithm, upscale_algorithm, resize_output=True):
+        _guard_group("copy crop inputs", (image.device, tensor_bytes(image)), (mask.device, tensor_bytes(mask)))
         image = image.clone()
         mask = mask.clone()
         
@@ -885,7 +986,11 @@ class CPUProcessorLogic(ProcessorLogic):
             down_padding = (new_y + new_h - image_h)
             expanded_image_h += down_padding
 
-        # Step 5: Create the new image and mask
+        # Step 5: Create the new image and mask, allowing for the largest repeated edge.
+        pixels = expanded_image_h * expanded_image_w
+        _guard_group("allocate padded crop canvas",
+                     (image.device, 2 * pixels * image.shape[0] * image.shape[3] * image.element_size()),
+                     (mask.device, pixels * mask.shape[0] * mask.element_size()))
         expanded_image = torch.zeros((image.shape[0], expanded_image_h, expanded_image_w, image.shape[3]), device=image.device, dtype=image.dtype)
         expanded_mask = torch.ones((mask.shape[0], expanded_image_h, expanded_image_w), device=mask.device, dtype=mask.dtype)
 
@@ -955,7 +1060,7 @@ class GPUProcessorLogic(ProcessorLogic):
         height = max(1, int(height))
         c = samples.shape[-1]
         if c == 2:
-            samples = torch.cat([samples[..., 0:1].repeat(1, 1, 1, 3), samples[..., 1:2]], dim=-1)
+            samples = _gray_alpha_to_rgba(samples)
         elif c > 4:
             samples = samples[..., :4]
         mode = algorithm.lower()
@@ -967,7 +1072,7 @@ class GPUProcessorLogic(ProcessorLogic):
         results = []
         for i in range(samples.shape[0]):
             results.append(_pil_resize_image(samples[i], width, height, algorithm_enum))
-        samples = torch.stack(results, dim=0).to(original_device)
+        samples = _move(_stack(results, "stack Pillow resize output"), original_device, "return Pillow resize to device")
         samples = samples.movedim(1, -1)
         return samples
 
@@ -983,6 +1088,7 @@ class GPUProcessorLogic(ProcessorLogic):
             elif samples.shape[1] == 1:
                 samples = samples.squeeze(1)
             elif samples.shape[-1] in [3, 4]:
+                _guard(samples.device, 3 * tensor_bytes(samples[..., 0]), "convert resize mask to grayscale")
                 samples = 0.2989 * samples[..., 0] + 0.5870 * samples[..., 1] + 0.1140 * samples[..., 2]
             else:
                 samples = samples[..., 0]
@@ -993,9 +1099,11 @@ class GPUProcessorLogic(ProcessorLogic):
         algorithm_enum = _get_pil_resampling(algorithm)
         results = []
         for i in range(samples.shape[0]):
-            samples_pil: Image.Image = F.to_pil_image(samples[i].float().cpu()).resize((width, height), algorithm_enum)
+            _guard("cpu", _pillow_resize_bytes(samples[i], width, height), "resize mask on CPU")
+            sample = _move(samples[i], "cpu", "stage mask for Pillow", dtype=torch.float32)
+            samples_pil: Image.Image = F.to_pil_image(sample).resize((width, height), algorithm_enum)
             results.append(F.to_tensor(samples_pil).squeeze(0))
-        samples = torch.stack(results, dim=0).to(original_device)
+        samples = _move(_stack(results, "stack Pillow resize output"), original_device, "return Pillow resize to device")
         return samples
 
     def fillholes_iterative_hipass_fill_m(self, samples):
@@ -1007,19 +1115,21 @@ class GPUProcessorLogic(ProcessorLogic):
         results = []
         original_device = samples.device
         for i in range(samples.shape[0]):
-            mask_np = samples[i].float().cpu().numpy()
+            _guard("cpu", 36 * samples[i].numel(), "fill mask holes on CPU")
+            mask_np = _move(samples[i], "cpu", "stage mask for hole filling", dtype=torch.float32).numpy()
             for threshold in thresholds:
                 thresholded_mask = mask_np >= threshold
                 closed_mask = binary_closing(thresholded_mask, structure=np.ones((3, 3)), border_value=1)
                 filled_mask = binary_fill_holes(closed_mask)
                 mask_np = np.maximum(mask_np, np.where(filled_mask != 0, threshold, 0))
             results.append(torch.from_numpy(mask_np.astype(np.float32)))
-        res = torch.stack(results, dim=0).to(original_device)
+        res = _move(_stack(results, "stack processed masks"), original_device, "return processed mask to device")
         if is_2d:
             res = res.squeeze(0)
         return res
 
     def hipassfilter_m(self, samples, threshold):
+        _guard(samples.device, tensor_bytes(samples) + samples.numel(), "filter mask peaks")
         filtered_mask = samples.clone()
         filtered_mask[filtered_mask < threshold] = 0
         return filtered_mask
@@ -1032,8 +1142,6 @@ class GPUProcessorLogic(ProcessorLogic):
             is_2d = True
             mask = mask.unsqueeze(0)
         orig_dtype = mask.dtype
-        if not mask.is_floating_point():
-            mask = mask.float()
         # Dilation can be approximated with max pooling
         sigma = pixels / 4
         kernel_size = math.ceil(sigma * 1.5 + 1)
@@ -1041,7 +1149,15 @@ class GPUProcessorLogic(ProcessorLogic):
             kernel_size += 1
             
         padding = kernel_size // 2
-        
+        batch, height, width = mask.shape
+        itemsize = mask.element_size() if mask.is_floating_point() else 4
+        padded = batch * (height + 2 * padding) * (width + 2 * padding) * itemsize
+        # PyTorch's max-pool backend can materialize int64 argmax indices.
+        pool_buffers = mask.numel() * (2 * itemsize + 8)
+        _guard(mask.device, padded + pool_buffers, "dilate mask on selected device")
+        if not mask.is_floating_point():
+            mask = mask.float()
+
         # mask is [B, H, W] -> [B, 1, H, W]
         mask_in = mask.unsqueeze(1)
         
@@ -1062,6 +1178,7 @@ class GPUProcessorLogic(ProcessorLogic):
         return res
 
     def invert_m(self, samples):
+        _guard(samples.device, 2 * samples.numel() * max(samples.element_size(), 4), "invert mask")
         if samples.dtype == torch.bool:
             return (~samples).float()
         inverted_mask = samples.clone()
@@ -1077,12 +1194,19 @@ class GPUProcessorLogic(ProcessorLogic):
         if samples.ndim == 2:
             is_2d = True
             samples = samples.unsqueeze(0)
-        if not samples.is_floating_point():
-            samples = samples.float()
         sigma = pixels / 4
         # Gaussian blur implementation on GPU (Separable 2-pass 1D convolution for memory optimization)
         kernel_size = 2 * int(4.0 * sigma + 0.5) + 1
-        
+        batch, height, width = samples.shape
+        itemsize = samples.element_size() if samples.is_floating_point() else 4
+        expanded_axes = batch * (height * (width + kernel_size - 1) + width * (height + kernel_size - 1))
+        # Tensor buffers plus one convolution workspace. GEMM backends can lower to im2col.
+        convolution = samples.numel() * kernel_size
+        _guard(samples.device, itemsize * (expanded_axes + 4 * samples.numel() + 6 * kernel_size + convolution),
+               "blur mask on selected device")
+        if not samples.is_floating_point():
+            samples = samples.float()
+
         # Create gaussian kernel
         x = torch.arange(kernel_size, device=samples.device, dtype=samples.dtype) - (kernel_size - 1) / 2
         kernel_1d = torch.exp(-0.5 * (x / sigma).pow(2))
@@ -1109,6 +1233,7 @@ class GPUProcessorLogic(ProcessorLogic):
         return res
 
     def debug_context_location_in_image(self, image, x, y, w, h):
+        _guard(image.device, tensor_bytes(image), "copy debug image")
         debug_image = image.clone()
         B, img_h, img_w, C = image.shape
         x1 = max(0, min(img_w, int(x)))
@@ -1214,8 +1339,14 @@ class GPUProcessorLogic(ProcessorLogic):
         assert new_W >= 0, f"Error: Trying to crop too much, width ({new_W}) must be >= 0"
 
         if optional_context_mask is None:
+            _guard(image.device, B * H * W * mask.element_size(), "create outpainting context mask")
             optional_context_mask = torch.zeros(B, H, W, device=image.device, dtype=mask.dtype)
 
+        pixels = B * new_H * new_W
+        _guard_group("allocate outpainting canvas",
+                     (image.device, 2 * pixels * C * image.element_size()),
+                     (mask.device, pixels * mask.element_size()),
+                     (optional_context_mask.device, pixels * optional_context_mask.element_size()))
         expanded_image = torch.zeros(B, new_H, new_W, C, device=image.device, dtype=image.dtype)
         expanded_mask = torch.ones(B, new_H, new_W, device=mask.device, dtype=mask.dtype)
         expanded_optional_context_mask = torch.zeros(B, new_H, new_W, device=optional_context_mask.device, dtype=optional_context_mask.dtype)
@@ -1261,7 +1392,8 @@ class GPUProcessorLogic(ProcessorLogic):
         B, H, W = mask.shape
         device = mask.device
         
-        # Find which rows and columns have any mask content
+        # Find which rows and columns have any mask content.
+        _guard(device, B * (H + W) * (4 * 8 + 1 + mask.element_size()), "find device context coordinates")
         any_y = mask.max(dim=2).values > 0. # [B, H]
         any_x = mask.max(dim=1).values > 0. # [B, W]
         
@@ -1343,6 +1475,7 @@ class GPUProcessorLogic(ProcessorLogic):
         return None, new_x, new_y, new_w, new_h
 
     def crop_magic_im(self, image, mask, x, y, w, h, target_w, target_h, padding, downscale_algorithm, upscale_algorithm, resize_output=True):
+        _guard_group("copy crop inputs", (image.device, tensor_bytes(image)), (mask.device, tensor_bytes(mask)))
         image = image.clone()
         mask = mask.clone()
         
@@ -1471,7 +1604,11 @@ class GPUProcessorLogic(ProcessorLogic):
             down_padding = (new_y + new_h - image_h)
             expanded_image_h += down_padding
 
-        # Step 5: Create the new image and mask
+        # Step 5: Create the new image and mask, allowing for the largest repeated edge.
+        pixels = expanded_image_h * expanded_image_w
+        _guard_group("allocate padded crop canvas",
+                     (image.device, 2 * pixels * image.shape[0] * image.shape[3] * image.element_size()),
+                     (mask.device, pixels * mask.shape[0] * mask.element_size()))
         expanded_image = torch.zeros((image.shape[0], expanded_image_h, expanded_image_w, image.shape[3]), device=image.device, dtype=image.dtype)
         expanded_mask = torch.ones((mask.shape[0], expanded_image_h, expanded_image_w), device=mask.device, dtype=mask.dtype)
 
@@ -1667,9 +1804,11 @@ class InpaintCropImproved:
 
         if device_mode == "gpu (much faster)":
             device = comfy.model_management.get_torch_device()
-            image = image.to(device)
-            if mask is not None: mask = mask.to(device)
-            if optional_context_mask is not None: optional_context_mask = optional_context_mask.to(device)
+            image = _move(image, device, "transfer crop image to device")
+            if mask is not None:
+                mask = _move(mask, device, "transfer crop mask to device")
+            if optional_context_mask is not None:
+                optional_context_mask = _move(optional_context_mask, device, "transfer context mask to device")
             processor = GPUProcessorLogic()
         else:
             processor = CPUProcessorLogic()
@@ -1717,35 +1856,40 @@ class InpaintCropImproved:
         # Spatial resolution reconciliation for mask and optional_context_mask
         if mask is not None and (mask.shape[1] != image.shape[1] or mask.shape[2] != image.shape[2]):
             if torch.count_nonzero(mask) == 0:
-                mask = torch.zeros((mask.shape[0], image.shape[1], image.shape[2]), device=image.device, dtype=image.dtype)
+                shape = (mask.shape[0], image.shape[1], image.shape[2])
+                _guard(image.device, math.prod(shape) * image.element_size(), "match empty mask dimensions")
+                mask = torch.zeros(shape, device=image.device, dtype=image.dtype)
             else:
                 mask = processor.rescale_m(mask, image.shape[2], image.shape[1], "bilinear")
 
         if optional_context_mask is not None and (optional_context_mask.shape[1] != image.shape[1] or optional_context_mask.shape[2] != image.shape[2]):
             if torch.count_nonzero(optional_context_mask) == 0:
-                optional_context_mask = torch.zeros((optional_context_mask.shape[0], image.shape[1], image.shape[2]), device=image.device, dtype=image.dtype)
+                shape = (optional_context_mask.shape[0], image.shape[1], image.shape[2])
+                _guard(image.device, math.prod(shape) * image.element_size(), "match empty mask dimensions")
+                optional_context_mask = torch.zeros(shape, device=image.device, dtype=image.dtype)
             else:
                 optional_context_mask = processor.rescale_m(optional_context_mask, image.shape[2], image.shape[1], "bilinear")
 
         # If no mask is provided, create one with the shape of the image
         if mask is None:
-            mask = torch.zeros_like(image[:, :, :, 0])
+            mask_plane = image[..., 0]
+            _guard(image.device, tensor_bytes(mask_plane), "create empty mask")
+            mask = torch.zeros_like(mask_plane)
 
         # If no optional_context_mask is provided, create one with the shape of the image
         if optional_context_mask is None:
-            optional_context_mask = torch.zeros_like(image[:, :, :, 0])
+            mask_plane = image[..., 0]
+            _guard(image.device, tensor_bytes(mask_plane), "create empty mask")
+            optional_context_mask = torch.zeros_like(mask_plane)
 
         # Batch size harmonization across image, mask, and optional_context_mask
         target_batch = max(image.shape[0], mask.shape[0], optional_context_mask.shape[0])
         if image.shape[0] != target_batch:
-            idx = [i % image.shape[0] for i in range(target_batch)]
-            image = image[idx].clone()
+            image = _tile_batch(image, target_batch, "match crop batch size")
         if mask.shape[0] != target_batch:
-            idx = [i % mask.shape[0] for i in range(target_batch)]
-            mask = mask[idx].clone()
+            mask = _tile_batch(mask, target_batch, "match crop batch size")
         if optional_context_mask.shape[0] != target_batch:
-            idx = [i % optional_context_mask.shape[0] for i in range(target_batch)]
-            optional_context_mask = optional_context_mask[idx].clone()
+            optional_context_mask = _tile_batch(optional_context_mask, target_batch, "match crop batch size")
 
         if self.DEBUG_MODE and getattr(self, "VERBOSE", True):
             print('Inpaint Crop Batch ready')
@@ -1866,15 +2010,15 @@ class InpaintCropImproved:
             result_stitcher['canvas_to_orig_y'].append(cto_y)
             result_stitcher['canvas_to_orig_w'].append(cto_w)
             result_stitcher['canvas_to_orig_h'].append(cto_h)
-            result_stitcher['canvas_image'].append(canvas_image.cpu())
+            result_stitcher['canvas_image'].append(_move(canvas_image, "cpu", "return crop canvas to CPU"))
             result_stitcher['cropped_to_canvas_x'].append(ctc_x)
             result_stitcher['cropped_to_canvas_y'].append(ctc_y)
             result_stitcher['cropped_to_canvas_w'].append(ctc_w)
             result_stitcher['cropped_to_canvas_h'].append(ctc_h)
-            result_stitcher['cropped_mask_for_blend'].append(p_mask_blend.cpu())
+            result_stitcher['cropped_mask_for_blend'].append(_move(p_mask_blend, "cpu", "return blend mask to CPU"))
 
-            result_image.append(p_crop.squeeze(0).cpu())
-            result_mask.append(p_mask.squeeze(0).cpu())
+            result_image.append(_move(p_crop.squeeze(0), "cpu", "return crop image to CPU"))
+            result_mask.append(_move(p_mask.squeeze(0), "cpu", "return crop mask to CPU"))
 
             # Debugs
             if self.DEBUG_MODE:
@@ -1934,8 +2078,8 @@ class InpaintCropImproved:
                 debug_outputs["DEBUG_cropped_mask_blend"].append(p_mask_blend.squeeze(0).cpu())
 
         # Final stacking on CPU
-        result_image = torch.stack(result_image, dim=0)
-        result_mask = torch.stack(result_mask, dim=0)
+        result_image = _stack(result_image, "stack crop image outputs")
+        result_mask = _stack(result_mask, "stack crop mask outputs")
 
         if self.DEBUG_MODE:
             # Everything is already on CPU, stack will be memory-safe
@@ -2010,22 +2154,16 @@ class InpaintStitchImproved:
 
         if device_mode == "gpu (much faster)":
             device = comfy.model_management.get_torch_device()
-            inpainted_image = inpainted_image.to(device)
             processor = GPUProcessorLogic()
         else:
             device = torch.device("cpu")
             processor = CPUProcessorLogic()
 
-        # Pre-move stitcher data to device to avoid moving in loop
-        for key in ['canvas_image', 'cropped_mask_for_blend']:
-            if key in stitcher:
-                stitcher[key] = [t.to(device) if torch.is_tensor(t) else t for t in stitcher[key]]
-
         batch_size = inpainted_image.shape[0]
         stitcher_len = max(1, len(stitcher['cropped_to_canvas_x']))
         
         for i in range(batch_size):
-            one_image = inpainted_image[i:i+1]
+            one_image = _move(inpainted_image[i:i+1], device, "transfer stitch image to device")
             
             one_stitcher = {}
             for key in ['downscale_algorithm', 'upscale_algorithm', 'blend_pixels']:
@@ -2033,16 +2171,19 @@ class InpaintStitchImproved:
             for key in ['canvas_to_orig_x', 'canvas_to_orig_y', 'canvas_to_orig_w', 'canvas_to_orig_h', 'canvas_image', 'cropped_to_canvas_x', 'cropped_to_canvas_y', 'cropped_to_canvas_w', 'cropped_to_canvas_h', 'cropped_mask_for_blend']:
                 idx = 0 if stitcher_len == 1 else (i % stitcher_len)
                 one_stitcher[key] = stitcher[key][idx]
+            for key in ("canvas_image", "cropped_mask_for_blend"):
+                tensor = one_stitcher[key]
+                if torch.is_tensor(tensor):
+                    one_stitcher[key] = _move(tensor, device, "transfer cached stitch input to device")
 
             one_image, = self.inpaint_stitch_single_image(one_stitcher, one_image, processor)
-            results.append(one_image.squeeze(0))
+            results.append(_move(one_image.squeeze(0), "cpu", "return stitched image to CPU"))
 
         # Images that kept transparency come out RGBA; give the rest an opaque alpha so the batch stacks
         if any(r.shape[-1] == 4 for r in results):
             results = [r if r.shape[-1] == 4 else _add_opaque_alpha(r) for r in results]
 
-        result_batch = torch.stack(results, dim=0)
-        result_batch = result_batch.cpu()
+        result_batch = _stack(results, "stack stitched image outputs")
 
         return (result_batch,)
 
