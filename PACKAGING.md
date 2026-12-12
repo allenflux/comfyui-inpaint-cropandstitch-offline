@@ -38,3 +38,7 @@ Upstream repository: https://github.com/lquesada/ComfyUI-Inpaint-CropAndStitch
 - CUDA budget refusal and CUDA OOM recovery were tested by injection. Physical CUDA peak memory and model-dependent inference were outside this test.
 - The unmocked cgroup limit also rejected the oversized request. Inpaint resize image on CPU needs 12.01 GiB of available RAM, but only 1.95 GiB is available. Reduce the size of the requested output.
 - Representative workflow passed: crop 64×64 and stitch blue patch into original red 96×80 image.
+
+## Schema verification 3.0.22
+
+The `comfy-nodes.json` records all 2 node IDs and their schemas as observed in the cached `comfyui:0.46.0-5090-test` Linux x86_64 image in CPU mode with no external networking and a 2.5 GiB memory limit. This revision adds the manifest.
