@@ -1,3 +1,123 @@
+# Inpaint CropAndStitch
+
+按遮罩裁出需要重绘的区域，保留周围画面作为生成参考。重绘后将裁剪信息交给 Stitch，把结果贴回原图的对应位置。
+
+[节点索引](#catalog)　·　[示例工作流 ↗](https://github.com/allenflux/comfyui-workflow-checks/blob/main/workflows/049-inpaint-crop-stitch.json)　·　[打包说明](PACKAGING.md)　·　[许可协议](LICENSE)　·　[原版说明](#original)
+
+## 使用示例
+
+```mermaid
+flowchart LR
+    A["标记待重绘区域"] --> B["裁出局部与周边画面"] --> C["单独重绘裁剪区域"] --> D["按原坐标贴回图像"]
+    style A fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+    style B fill:#ede9fe,stroke:#8b5cf6,color:#4c1d95
+    style C fill:#ede9fe,stroke:#8b5cf6,color:#4c1d95
+    style D fill:#ccfbf1,stroke:#0d9488,color:#134e4a
+```
+
+## 安装与定位
+
+接口参考版本 **3.0.23**　·　**2** 个节点　·　部署基线 **Linux x86_64 / Python 3.12 / ComfyUI 0.48.1**
+
+在已配置对应 Registry 的 ComfyUI 环境中，使用以下命令安装指定版本。`--no-deps` 会跳过依赖安装，运行时使用镜像和包内提供的依赖。
+
+```bash
+comfy node install comfyui-inpaint-cropandstitch-offline@3.0.23 --mode local --no-deps --exit-on-fail
+```
+
+重启 ComfyUI 后，在画布上双击并搜索 **✂️ Inpaint Crop**。导入 API 工作流时，用下表中的 `class_type` 核对节点标识。
+
+<a name="catalog"></a>
+
+## 节点索引
+
+点击节点名查看接线图。蓝色表示必填项，橙色表示可选项，绿色表示输出。`COMBO` 表示下拉选择。端口较多时，图中每组展示前四项，完整顺序见图下方的表格。
+
+| 节点接线图 | 工作流 class_type | 必填 / 可选 | 输出类型 |
+|:---|:---|---:|:---|
+| [✂️ Inpaint Crop](#node-1) | `InpaintCropImproved` | 25 / 2 | `STITCHER` · `IMAGE` · `MASK` |
+| [✂️ Inpaint Stitch](#node-2) | `InpaintStitchImproved` | 2 / 0 | `IMAGE` |
+
+<a name="node-1"></a>
+
+### ✂️ Inpaint Crop
+
+工作流标识 `InpaintCropImproved`　·　菜单 `inpaint`
+
+```mermaid
+flowchart LR
+    N["Inpaint Crop"]
+    A["context_from_mask_extend_factor · FLOAT<br/>device_mode · COMBO<br/>downscale_algorithm · COMBO<br/>extend_down_factor · FLOAT<br/>另有 21 项"] -->|必填| N
+    B["mask · MASK<br/>optional_context_mask · MASK"] -->|可选| N
+    N -->|输出| Z["stitcher · STITCHER<br/>cropped_image · IMAGE<br/>cropped_mask · MASK"]
+    style N fill:#ede9fe,stroke:#8b5cf6,color:#4c1d95
+    style A fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+    style B fill:#fef3c7,stroke:#d97706,color:#78350f
+    style Z fill:#ccfbf1,stroke:#0d9488,color:#134e4a
+```
+
+| 方向 | 端口或参数 | 数据类型 | 说明或取值 |
+|:---|:---|:---|:---|
+| 必填 | `context_from_mask_extend_factor` | `FLOAT` | 1.0 ～ 100.0 |
+| 必填 | `device_mode` | `COMBO` | 下拉选项 |
+| 必填 | `downscale_algorithm` | `COMBO` | 下拉选项 |
+| 必填 | `extend_down_factor` | `FLOAT` | 0.01 ～ 100.0 |
+| 必填 | `extend_for_outpainting` | `BOOLEAN` | 布尔值 |
+| 必填 | `extend_left_factor` | `FLOAT` | 0.01 ～ 100.0 |
+| 必填 | `extend_right_factor` | `FLOAT` | 0.01 ～ 100.0 |
+| 必填 | `extend_up_factor` | `FLOAT` | 0.01 ～ 100.0 |
+| 必填 | `image` | `IMAGE` | 图像批次 |
+| 必填 | `mask_blend_pixels` | `INT` | 0 ～ 256 |
+| 必填 | `mask_expand_pixels` | `INT` | 0 ～ 16384 |
+| 必填 | `mask_fill_holes` | `BOOLEAN` | 布尔值 |
+| 必填 | `mask_hipass_filter` | `FLOAT` | 0 ～ 1 |
+| 必填 | `mask_invert` | `BOOLEAN` | 布尔值 |
+| 必填 | `output_padding` | `COMBO` | 下拉选项 |
+| 必填 | `output_resize_to_target_size` | `BOOLEAN` | 布尔值 |
+| 必填 | `output_target_height` | `INT` | 64 ～ 16384 |
+| 必填 | `output_target_width` | `INT` | 64 ～ 16384 |
+| 必填 | `preresize` | `BOOLEAN` | 布尔值 |
+| 必填 | `preresize_max_height` | `INT` | 0 ～ 16384 |
+| 必填 | `preresize_max_width` | `INT` | 0 ～ 16384 |
+| 必填 | `preresize_min_height` | `INT` | 0 ～ 16384 |
+| 必填 | `preresize_min_width` | `INT` | 0 ～ 16384 |
+| 必填 | `preresize_mode` | `COMBO` | 下拉选项 |
+| 必填 | `upscale_algorithm` | `COMBO` | 下拉选项 |
+| 可选 | `mask` | `MASK` | 遮罩 |
+| 可选 | `optional_context_mask` | `MASK` | 遮罩 |
+| 输出 1 | `stitcher` | `STITCHER` | — |
+| 输出 2 | `cropped_image` | `IMAGE` | 图像批次 |
+| 输出 3 | `cropped_mask` | `MASK` | 遮罩 |
+
+<a name="node-2"></a>
+
+### ✂️ Inpaint Stitch
+
+工作流标识 `InpaintStitchImproved`　·　菜单 `inpaint`
+
+```mermaid
+flowchart LR
+    N["Inpaint Stitch"]
+    A["inpainted_image · IMAGE<br/>stitcher · STITCHER"] -->|必填| N
+    N -->|输出| Z["image · IMAGE"]
+    style N fill:#ede9fe,stroke:#8b5cf6,color:#4c1d95
+    style A fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+    style Z fill:#ccfbf1,stroke:#0d9488,color:#134e4a
+```
+
+| 方向 | 端口或参数 | 数据类型 | 说明或取值 |
+|:---|:---|:---|:---|
+| 必填 | `inpainted_image` | `IMAGE` | 图像批次 |
+| 必填 | `stitcher` | `STITCHER` | — |
+| 输出 1 | `image` | `IMAGE` | 图像批次 |
+
+<a name="original"></a>
+
+## 原版说明
+
+<details>
+<summary>展开查看原有文档、来源与版本说明</summary>
+
 ComfyUI-Inpaint-CropAndStitch
 
 Copyright (c) 2024-2026, Luis Quesada Torres - https://github.com/lquesada | www.luisquesada.com
@@ -153,3 +273,6 @@ This repository uses some code from comfy_extras (https://github.com/comfyanonym
 
 # License
 GNU GENERAL PUBLIC LICENSE Version 3, see [LICENSE](LICENSE)
+
+
+</details>
