@@ -1,25 +1,20 @@
-# Inpaint CropAndStitch
+<h1 align="center"><img width="100%" src="docs-cn/art/header.svg" alt="Inpaint Crop &amp; Stitch · 按遮罩裁出重绘区域并贴回原位"></h1>
+
+<p align="center"><a href="#catalog"><img src="docs-cn/art/catalog.svg" alt="节点索引" width="144"></a>　<a href="#install"><img src="docs-cn/art/setup.svg" alt="安装指南" width="144"></a>　<a href="https://github.com/allenflux/comfyui-workflow-checks/blob/main/workflows/049-inpaint-crop-stitch.json"><img src="docs-cn/art/example.svg" alt="示例工作流" width="144"></a></p>
 
 按遮罩裁出需要重绘的区域，保留周围画面作为生成参考。重绘后将裁剪信息交给 Stitch，把结果贴回原图的对应位置。
 
-[节点索引](#catalog)　·　[示例工作流 ↗](https://github.com/allenflux/comfyui-workflow-checks/blob/main/workflows/049-inpaint-crop-stitch.json)　·　[打包说明](PACKAGING.md)　·　[许可协议](LICENSE)　·　[原版说明](#original)
-
 ## 使用示例
 
-```mermaid
-flowchart LR
-    A["标记待重绘区域"] --> B["裁出局部与周边画面"] --> C["单独重绘裁剪区域"] --> D["按原坐标贴回图像"]
-    style A fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    style B fill:#ede9fe,stroke:#8b5cf6,color:#4c1d95
-    style C fill:#ede9fe,stroke:#8b5cf6,color:#4c1d95
-    style D fill:#ccfbf1,stroke:#0d9488,color:#134e4a
-```
+![标记待重绘区域 → 裁出局部与周边画面 → 单独重绘裁剪区域 → 按原坐标贴回图像](docs-cn/art/workflow.svg)
+
+<a name="install"></a>
 
 ## 安装与定位
 
 接口参考版本 **3.0.23**　·　**2** 个节点　·　部署基线 **Linux x86_64 / Python 3.12 / ComfyUI 0.48.1**
 
-在已配置对应 Registry 的 ComfyUI 环境中，使用以下命令安装指定版本。`--no-deps` 会跳过依赖安装，运行时使用镜像和包内提供的依赖。
+配置好对应的 Registry 后，执行以下命令。`--no-deps` 会跳过依赖安装，运行时使用镜像和包内提供的依赖。
 
 ```bash
 comfy node install comfyui-inpaint-cropandstitch-offline@3.0.23 --mode local --no-deps --exit-on-fail
@@ -31,7 +26,7 @@ comfy node install comfyui-inpaint-cropandstitch-offline@3.0.23 --mode local --n
 
 ## 节点索引
 
-点击节点名查看接线图。蓝色表示必填项，橙色表示可选项，绿色表示输出。`COMBO` 表示下拉选择。端口较多时，图中每组展示前四项，完整顺序见图下方的表格。
+点击节点名查看接线图。实线表示必填输入或输出，虚线表示可选输入。`COMBO` 表示下拉选择。端口较多时，图中每组展示前四项，完整顺序见图下方的表格。
 
 | 节点接线图 | 工作流 class_type | 必填 / 可选 | 输出类型 |
 |:---|:---|---:|:---|
@@ -44,17 +39,7 @@ comfy node install comfyui-inpaint-cropandstitch-offline@3.0.23 --mode local --n
 
 工作流标识 `InpaintCropImproved`　·　菜单 `inpaint`
 
-```mermaid
-flowchart LR
-    N["Inpaint Crop"]
-    A["context_from_mask_extend_factor · FLOAT<br/>device_mode · COMBO<br/>downscale_algorithm · COMBO<br/>extend_down_factor · FLOAT<br/>另有 21 项"] -->|必填| N
-    B["mask · MASK<br/>optional_context_mask · MASK"] -->|可选| N
-    N -->|输出| Z["stitcher · STITCHER<br/>cropped_image · IMAGE<br/>cropped_mask · MASK"]
-    style N fill:#ede9fe,stroke:#8b5cf6,color:#4c1d95
-    style A fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    style B fill:#fef3c7,stroke:#d97706,color:#78350f
-    style Z fill:#ccfbf1,stroke:#0d9488,color:#134e4a
-```
+![✂️ Inpaint Crop · 接线图](docs-cn/art/node-001.svg)
 
 | 方向 | 端口或参数 | 数据类型 | 说明或取值 |
 |:---|:---|:---|:---|
@@ -95,21 +80,17 @@ flowchart LR
 
 工作流标识 `InpaintStitchImproved`　·　菜单 `inpaint`
 
-```mermaid
-flowchart LR
-    N["Inpaint Stitch"]
-    A["inpainted_image · IMAGE<br/>stitcher · STITCHER"] -->|必填| N
-    N -->|输出| Z["image · IMAGE"]
-    style N fill:#ede9fe,stroke:#8b5cf6,color:#4c1d95
-    style A fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    style Z fill:#ccfbf1,stroke:#0d9488,color:#134e4a
-```
+![✂️ Inpaint Stitch · 接线图](docs-cn/art/node-002.svg)
 
 | 方向 | 端口或参数 | 数据类型 | 说明或取值 |
 |:---|:---|:---|:---|
 | 必填 | `inpainted_image` | `IMAGE` | 图像批次 |
 | 必填 | `stitcher` | `STITCHER` | — |
 | 输出 1 | `image` | `IMAGE` | 图像批次 |
+
+## 参考资料
+
+[打包说明](PACKAGING.md)　 / 　[许可协议](LICENSE)　 / 　[原版说明](#original)
 
 <a name="original"></a>
 
