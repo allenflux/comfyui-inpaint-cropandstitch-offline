@@ -1,41 +1,87 @@
-<h1 align="center"><img width="100%" src="docs-cn/art/header.svg" alt="Inpaint Crop &amp; Stitch · 按遮罩裁出重绘区域并贴回原位"></h1>
+# Inpaint Crop & Stitch
 
-<p align="center"><a href="#catalog"><img src="docs-cn/art/catalog.svg" alt="节点索引" width="144"></a>　<a href="#install"><img src="docs-cn/art/setup.svg" alt="安装指南" width="144"></a>　<a href="https://github.com/allenflux/comfyui-workflow-checks/blob/main/workflows/049-inpaint-crop-stitch.json"><img src="docs-cn/art/example.svg" alt="示例工作流" width="144"></a></p>
+简体中文 · [English](README.en.md)
 
-按遮罩裁出需要重绘的区域，保留周围画面作为生成参考。重绘后将裁剪信息交给 Stitch，把结果贴回原图的对应位置。
+## 简介
 
-## 使用示例
+按遮罩裁出需要重绘的区域，保留周围画面作为生成参考。
 
-![标记待重绘区域 → 裁出局部与周边画面 → 单独重绘裁剪区域 → 按原坐标贴回图像](docs-cn/art/workflow.svg)
+**主要功能**
+
+- 用独立的上下文遮罩指定参考范围
+- 分别控制四边扩图比例和遮罩过渡宽度
+- 通过 `stitcher` 保留回贴所需的裁剪信息
+
+<details>
+<summary>常用参数的可选值</summary>
+
+- [✂️ Inpaint Crop](#node-1) · `device_mode`  
+  `cpu (compatible)` · `gpu (much faster)`
+- [✂️ Inpaint Crop](#node-1) · `downscale_algorithm`  
+  `nearest` · `bilinear` · `bicubic` · `lanczos` · `box` · `hamming`
+- [✂️ Inpaint Crop](#node-1) · `upscale_algorithm`  
+  `nearest` · `bilinear` · `bicubic` · `lanczos` · `box` · `hamming`
+
+</details>
+
+<a name="catalog"></a>
+
+[查看全部 2 个节点及接线图](#ports)
+
+## 示例
+
+<details>
+<summary>局部重绘后贴回原图</summary>
+
+只重绘画面中的小区域时，可以把遮罩周围的背景一起裁出，让模型参考附近的纹理。把裁剪信息传给回贴节点，就能将修复结果放回原位。
+
+相关节点　[✂️ Inpaint Crop](#node-1) · [✂️ Inpaint Stitch](#node-2)
+
+![局部重绘后贴回原图](docs-cn/art/workflow.svg)
+
+![✂️ Inpaint Crop 接线图](docs-cn/art/node-001.svg)
+
+</details>
+
+<details>
+<summary>裁切与原位贴回</summary>
+
+在 CPU 上按全覆盖蒙版裁切图像，将裁切结果直接贴回原位，融合宽度设为 `4` 像素。
+
+示例节点　[✂️ Inpaint Crop](#node-1)
+
+![裁切与原位贴回](docs-cn/art/node-001.svg)
+
+</details>
+
+## ComfyUI 工作流
+
+[裁切与原位贴回 · API JSON](https://github.com/allenflux/comfyui-workflow-checks/blob/main/workflows/049-inpaint-crop-stitch.json)
+
+预览图尺寸应为 `64 × 64` 像素。
 
 <a name="install"></a>
 
-## 安装与定位
+## 安装
 
-接口参考版本 **3.0.23**　·　**2** 个节点　·　部署基线 **Linux x86_64 / Python 3.12 / ComfyUI 0.48.1**
-
-配置好对应的 Registry 后，执行以下命令。`--no-deps` 会跳过依赖安装，运行时使用镜像和包内提供的依赖。
+先安装 [ComfyUI](https://github.com/Comfy-Org/ComfyUI) 和 `comfy-cli`，将 CLI 指向提供此版本的 Registry。
 
 ```bash
 comfy node install comfyui-inpaint-cropandstitch-offline@3.0.23 --mode local --no-deps --exit-on-fail
 ```
 
-重启 ComfyUI 后，在画布上双击并搜索 **✂️ Inpaint Crop**。导入 API 工作流时，用下表中的 `class_type` 核对节点标识。
+`--no-deps` 会跳过依赖安装，运行时使用镜像和包中已有的依赖。重启 ComfyUI 后，双击画布搜索 `✂️ Inpaint Crop`。
 
-<a name="catalog"></a>
+参考环境为 Linux x86_64、Python 3.12 和 ComfyUI 0.48.1。
 
-## 节点索引
+<a name="ports"></a>
 
-点击节点名查看接线图。实线表示必填输入或输出，虚线表示可选输入。`COMBO` 表示下拉选择。端口较多时，图中每组展示前四项，完整顺序见图下方的表格。
-
-| 节点接线图 | 工作流 class_type | 必填 / 可选 | 输出类型 |
-|:---|:---|---:|:---|
-| [✂️ Inpaint Crop](#node-1) | `InpaintCropImproved` | 25 / 2 | `STITCHER` · `IMAGE` · `MASK` |
-| [✂️ Inpaint Stitch](#node-2) | `InpaintStitchImproved` | 2 / 0 | `IMAGE` |
+## 参数与接线图
 
 <a name="node-1"></a>
 
-### ✂️ Inpaint Crop
+<details>
+<summary>✂️ Inpaint Crop</summary>
 
 工作流标识 `InpaintCropImproved`　·　菜单 `inpaint`
 
@@ -74,9 +120,12 @@ comfy node install comfyui-inpaint-cropandstitch-offline@3.0.23 --mode local --n
 | 输出 2 | `cropped_image` | `IMAGE` | 图像批次 |
 | 输出 3 | `cropped_mask` | `MASK` | 遮罩 |
 
+</details>
+
 <a name="node-2"></a>
 
-### ✂️ Inpaint Stitch
+<details>
+<summary>✂️ Inpaint Stitch</summary>
 
 工作流标识 `InpaintStitchImproved`　·　菜单 `inpaint`
 
@@ -88,13 +137,13 @@ comfy node install comfyui-inpaint-cropandstitch-offline@3.0.23 --mode local --n
 | 必填 | `stitcher` | `STITCHER` | — |
 | 输出 1 | `image` | `IMAGE` | 图像批次 |
 
-## 参考资料
+</details>
 
-[打包说明](PACKAGING.md)　 / 　[许可协议](LICENSE)　 / 　[原版说明](#original)
+---
+
+[打包说明](PACKAGING.md) · [许可协议](LICENSE)
 
 <a name="original"></a>
-
-## 原版说明
 
 <details>
 <summary>展开查看原有文档、来源与版本说明</summary>
